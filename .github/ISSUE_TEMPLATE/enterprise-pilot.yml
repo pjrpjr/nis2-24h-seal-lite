@@ -1,0 +1,11 @@
+name: Enterprise Readiness Pilot (nis2-24h-seal-lite)
+description: Request a fixed-fee air-gapped compliance integration
+labels: ["enterprise-pilot"]
+body:
+  - type: input
+    id: org
+    attributes:
+      label: Organization & Jurisdiction
+      placeholder: e.g. EU Essential Entity / US Public Registrant
+    validations:
+      required: true

@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nis2-24h-seal-lite"
+version = "0.1.0"
+description = "Pure-stdlib EU NIS2 Art. 23 24h/72h/1-month CSIRT SLA clock, Implementing Regulation (EU) 2024/2690 threshold, 10/10 Art. 21 controls, Art. 20 management-body sign-off & bilateral Ed25519 sealer."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+nis2-seal = "adapters.eu_nis2_incident_seal.nis2_seal:main"
+
+[tool.setuptools.packages.find]
+include = ["sovereign_core*", "adapters*"]
