@@ -171,10 +171,17 @@ def verify_attestation(cert: dict[str, Any]) -> tuple[bool, str]:
     if sha256_hex(env_bytes) != cert["envelope_sha256"]:
         return False, "envelope_sha256_mismatch"
 
+    sig_b64 = cert["signature_b64"]
+    if not isinstance(sig_b64, str):
+        return False, "invalid_signature_base64"
     try:
-        sig_bytes = base64.b64decode(cert["signature_b64"], validate=True)
+        sig_bytes = base64.b64decode(sig_b64, validate=True)
     except Exception:
         return False, "invalid_signature_base64"
+    if base64.b64encode(sig_bytes).decode("ascii") != sig_b64:
+        return False, "non_canonical_signature_base64"
+    if len(sig_bytes) != 64:
+        return False, "invalid_ed25519_signature_length"
 
     with tempfile.TemporaryDirectory(prefix="sov_vrfy_") as td:
         pub_path = Path(td) / "pub.pem"
