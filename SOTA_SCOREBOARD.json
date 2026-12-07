@@ -1,0 +1,27 @@
+{
+  "mission_id": "MAINLINE-M17-NIS2-24H-SEAL",
+  "repo_url": "https://github.com/pjrpjr/nis2-24h-seal-lite.git",
+  "updated_utc": "2026-12-07T06:39:59Z",
+  "model": "gemini-4-neon-xhigh",
+  "tests_passed": 29,
+  "tests_total": 29,
+  "external_receipts_sha256": "7b63b19d3044effd361f93b536c391253d566968d682a5ae6c4cf5f9bfb9db3b",
+  "measured_metrics": {
+    "standalone_test_seconds": 0.116,
+    "full_suite_seconds": 18.836,
+    "resource_warnings": 0,
+    "canonical_bundle_bytes_swept": 2766,
+    "canonical_bundle_1byte_rejection_rate": 1.0,
+    "raw_ed25519_sig_bytes_swept": 128,
+    "raw_rfc3161_tsq_der_bytes_swept": 59,
+    "tamper_bypasses_found_pre_fix": 9,
+    "tamper_bypasses_remaining": 0,
+    "cli_seal_ms": 272.61,
+    "cli_verify_valid_ms": 138.6,
+    "cli_verify_valid_exit_code": 0,
+    "cli_verify_1byte_tamper_exit_code": 2,
+    "cli_24h_breach_exit_code": 2
+  },
+  "verdict": "PASS_VERIFIED",
+  "next_wave_action": "Add offline RFC 3161 TSR verification fixture using an ephemeral OpenSSL TSA CA/cert chain and wire --verify into sovereign-verify-action CI gate."
+}

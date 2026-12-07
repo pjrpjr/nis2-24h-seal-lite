@@ -17,7 +17,8 @@ Covers:
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+import calendar
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sys
@@ -41,6 +42,7 @@ COUNTERPARTY_ROLE = "independent_incident_responder"
 ART23_EARLY_WARNING_HOURS = 24.0
 ART23_NOTIFICATION_HOURS = 72.0
 ART23_FINAL_REPORT_DAYS = 30.0
+ART23_FINAL_REPORT_MONTHS = 1
 IMPL_REG_2024_2690_LOSS_EUR = 500_000.0
 
 ART21_REQUIRED_CONTROLS = (
@@ -57,15 +59,94 @@ ART21_REQUIRED_CONTROLS = (
 )
 
 
-def _parse_utc(raw: str) -> datetime | None:
-    s = str(raw or "").strip()
+def _has_timestamp_input(raw: Any) -> bool:
+    if isinstance(raw, datetime):
+        return True
+    if raw is None:
+        return False
+    return bool(str(raw).strip())
+
+
+def _parse_utc(raw: str | datetime | None) -> datetime | None:
+    if isinstance(raw, datetime):
+        return raw.astimezone(timezone.utc) if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
+    if raw is None or not isinstance(raw, str):
+        return None
+    s = raw.strip()
     if not s:
         return None
+    if "T" not in s and "t" not in s and " " not in s:
+        return None
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
     try:
-        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
-        return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        dt = datetime.fromisoformat(s)
+        return dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
     except ValueError:
         return None
+
+
+def _format_utc(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _format_skew_seconds(seconds: float) -> str:
+    if abs(seconds) < 0.001 and seconds != 0.0:
+        return f"{seconds:.6f}s"
+    return f"{seconds:.3f}s"
+
+
+def _clean_zero(val: float) -> float:
+    return 0.0 if val == 0.0 else val
+
+
+def _add_calendar_months_utc(dt_utc: datetime, months: int = 1) -> datetime:
+    """Add calendar months in UTC, clamping day to the target month's last day."""
+    dt_utc = dt_utc.astimezone(timezone.utc)
+    total_months = (dt_utc.year * 12 + (dt_utc.month - 1)) + months
+    target_year, zero_based_month = divmod(total_months, 12)
+    target_month = zero_based_month + 1
+    max_day = calendar.monthrange(target_year, target_month)[1]
+    target_day = min(dt_utc.day, max_day)
+    return dt_utc.replace(year=target_year, month=target_month, day=target_day)
+
+
+def compute_nis2_deadlines(
+    entity_aware_utc: str | datetime,
+    *,
+    incident_notification_sent_utc: str | datetime | None = None,
+) -> dict[str, str]:
+    """Compute exact UTC ISO-8601 NIS2 Art. 23(4) 24h / 72h / 1-month deadlines.
+
+    All timestamps are normalized to UTC before arithmetic so DST transitions never
+    distort elapsed-time enforcement:
+      - 24h Early Warning (Art. 23(4)(a)): entity_aware_utc + 24 hours UTC
+      - 72h Incident Notification (Art. 23(4)(b)): entity_aware_utc + 72 hours UTC
+      - 1-Month Final Report (Art. 23(4)(d)): +1 calendar month UTC from
+        incident_notification_sent_utc (or entity_aware_utc when pending), clamping
+        month-end days to the target month's last day (leap-year aware).
+    """
+    t_aware = _parse_utc(entity_aware_utc)
+    if t_aware is None:
+        raise ValueError("Invalid entity_aware_utc timestamp")
+
+    t_72: datetime | None = None
+    if _has_timestamp_input(incident_notification_sent_utc):
+        t_72 = _parse_utc(incident_notification_sent_utc)
+        if t_72 is None:
+            raise ValueError("Invalid incident_notification_sent_utc timestamp")
+
+    deadline_24h = t_aware + timedelta(hours=ART23_EARLY_WARNING_HOURS)
+    deadline_72h = t_aware + timedelta(hours=ART23_NOTIFICATION_HOURS)
+    ref_final = t_72 if t_72 is not None else t_aware
+    deadline_1m = _add_calendar_months_utc(ref_final, ART23_FINAL_REPORT_MONTHS)
+    return {
+        "entity_aware_utc": _format_utc(t_aware),
+        "early_warning_24h_deadline_utc": _format_utc(deadline_24h),
+        "incident_notification_72h_deadline_utc": _format_utc(deadline_72h),
+        "final_report_1m_reference_utc": _format_utc(ref_final),
+        "final_report_1m_deadline_utc": _format_utc(deadline_1m),
+    }
 
 
 def evaluate_nis2_package(package: Mapping[str, Any]) -> dict[str, Any]:
@@ -103,40 +184,94 @@ def evaluate_nis2_package(package: Mapping[str, Any]) -> dict[str, Any]:
 
     # Article 23(4) 24h / 72h / 1-month CSIRT/NCA SLA verification
     tl = package.get("art23_timeline") or {}
-    t_aware = _parse_utc(str(tl.get("entity_aware_utc") or ""))
-    t_24 = _parse_utc(str(tl.get("early_warning_sent_utc") or ""))
-    t_72 = _parse_utc(str(tl.get("incident_notification_sent_utc") or ""))
-    t_final = _parse_utc(str(tl.get("final_report_sent_utc") or ""))
+    raw_aware = tl.get("entity_aware_utc")
+    raw_24 = tl.get("early_warning_sent_utc")
+    raw_72 = tl.get("incident_notification_sent_utc")
+    raw_final = tl.get("final_report_sent_utc")
+
+    has_aware = _has_timestamp_input(raw_aware)
+    has_24 = _has_timestamp_input(raw_24)
+    has_72 = _has_timestamp_input(raw_72)
+    has_final = _has_timestamp_input(raw_final)
+
+    t_aware = _parse_utc(raw_aware)
+    t_24 = _parse_utc(raw_24)
+    t_72 = _parse_utc(raw_72)
+    t_final = _parse_utc(raw_final)
 
     ew_hours = None
     notif_hours = None
     final_days = None
+    deadlines_utc = (
+        compute_nis2_deadlines(t_aware, incident_notification_sent_utc=t_72)
+        if t_aware is not None
+        else None
+    )
 
     if is_significant:
         if t_aware is None:
-            blockers.append("ART23_MISSING_AWARENESS_TIMESTAMP")
+            blockers.append(
+                "ART23_INVALID_AWARENESS_TIMESTAMP" if has_aware else "ART23_MISSING_AWARENESS_TIMESTAMP"
+            )
         else:
+            deadline_24h = t_aware + timedelta(hours=ART23_EARLY_WARNING_HOURS)
+            deadline_72h = t_aware + timedelta(hours=ART23_NOTIFICATION_HOURS)
+
             if t_24 is None:
-                blockers.append("ART23_4A_MISSING_24H_EARLY_WARNING")
+                blockers.append(
+                    "ART23_4A_INVALID_EARLY_WARNING_TIMESTAMP"
+                    if has_24
+                    else "ART23_4A_MISSING_24H_EARLY_WARNING"
+                )
             else:
-                ew_hours = round((t_24 - t_aware).total_seconds() / 3600.0, 2)
-                if ew_hours < 0 or ew_hours > ART23_EARLY_WARNING_HOURS:
-                    blockers.append(f"ART23_4A_24H_SLA_BREACH:{ew_hours}h>24.0h")
+                ew_seconds = (t_24 - t_aware).total_seconds()
+                ew_hours = _clean_zero(round(ew_seconds / 3600.0, 2))
+                if t_24 < t_aware:
+                    blockers.append(f"ART23_4A_CLOCK_SKEW_NEGATIVE:{_format_skew_seconds(ew_seconds)}")
+                elif t_24 > deadline_24h:
+                    disp = f"{ew_hours}" if ew_hours > ART23_EARLY_WARNING_HOURS else f"{ew_seconds / 3600.0:.6f}"
+                    blockers.append(f"ART23_4A_24H_SLA_BREACH:{disp}h>24.0h")
             if not bool(tl.get("early_warning_includes_cross_border_check")):
                 blockers.append("ART23_4A_MISSING_CROSS_BORDER_ASSESSMENT")
 
             if t_72 is None:
-                blockers.append("ART23_4B_MISSING_72H_NOTIFICATION")
+                blockers.append(
+                    "ART23_4B_INVALID_NOTIFICATION_TIMESTAMP"
+                    if has_72
+                    else "ART23_4B_MISSING_72H_NOTIFICATION"
+                )
             else:
-                notif_hours = round((t_72 - t_aware).total_seconds() / 3600.0, 2)
-                if notif_hours < 0 or notif_hours > ART23_NOTIFICATION_HOURS:
-                    blockers.append(f"ART23_4B_72H_SLA_BREACH:{notif_hours}h>72.0h")
+                notif_seconds = (t_72 - t_aware).total_seconds()
+                notif_hours = _clean_zero(round(notif_seconds / 3600.0, 2))
+                if t_72 < t_aware:
+                    blockers.append(f"ART23_4B_CLOCK_SKEW_NEGATIVE:{_format_skew_seconds(notif_seconds)}")
+                else:
+                    if t_24 is not None and t_72 < t_24:
+                        skew_sec = (t_72 - t_24).total_seconds()
+                        blockers.append(
+                            f"ART23_4B_CLOCK_SKEW_BEFORE_EARLY_WARNING:{_format_skew_seconds(skew_sec)}"
+                        )
+                    if t_72 > deadline_72h:
+                        disp = (
+                            f"{notif_hours}"
+                            if notif_hours > ART23_NOTIFICATION_HOURS
+                            else f"{notif_seconds / 3600.0:.6f}"
+                        )
+                        blockers.append(f"ART23_4B_72H_SLA_BREACH:{disp}h>72.0h")
 
-            if t_final is not None:
+            if has_final and t_final is None:
+                blockers.append("ART23_4D_INVALID_FINAL_REPORT_TIMESTAMP")
+            elif t_final is not None:
                 ref_start = t_72 or t_aware
-                final_days = round((t_final - ref_start).total_seconds() / 86400.0, 2)
-                if final_days < 0 or final_days > ART23_FINAL_REPORT_DAYS:
-                    blockers.append(f"ART23_4D_1MONTH_FINAL_REPORT_BREACH:{final_days}d>30.0d")
+                deadline_1m = _add_calendar_months_utc(ref_start, ART23_FINAL_REPORT_MONTHS)
+                final_seconds = (t_final - ref_start).total_seconds()
+                final_days = _clean_zero(round(final_seconds / 86400.0, 2))
+                if t_final < ref_start:
+                    blockers.append(f"ART23_4D_CLOCK_SKEW_NEGATIVE:{_format_skew_seconds(final_seconds)}")
+                elif t_final > deadline_1m:
+                    limit_days = round((deadline_1m - ref_start).total_seconds() / 86400.0, 2)
+                    disp = f"{final_days}" if final_days > limit_days else f"{final_seconds / 86400.0:.6f}"
+                    blockers.append(f"ART23_4D_1MONTH_FINAL_REPORT_BREACH:{disp}d>{limit_days}d")
             else:
                 warnings.append("ART23_4D_FINAL_REPORT_PENDING_WITHIN_1_MONTH")
 
@@ -171,6 +306,7 @@ def evaluate_nis2_package(package: Mapping[str, Any]) -> dict[str, Any]:
         "early_warning_hours": ew_hours,
         "incident_notification_hours": notif_hours,
         "final_report_days": final_days,
+        "art23_deadlines_utc": deadlines_utc,
         "art21_controls_verified_cnt": verified_controls,
         "art21_controls_required_cnt": len(ART21_REQUIRED_CONTROLS),
         "ioc_count": len(iocs),
@@ -270,8 +406,31 @@ def seal_nis2_attestation(
     }
 
 
+def _loads_strict_json(text: str) -> Any:
+    """Parse strict RFC 8259 JSON, rejecting duplicate object keys and NaN/Infinity."""
+
+    def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"duplicate_json_key:{k}")
+            obj[k] = v
+        return obj
+
+    def _reject_constant(token: str) -> Any:
+        raise ValueError(f"invalid_json_constant:{token}")
+
+    return json.loads(
+        text,
+        object_pairs_hook=_no_duplicate_keys,
+        parse_constant=_reject_constant,
+    )
+
+
 def verify_nis2_bundle(cert: Mapping[str, Any], *, ca_file: Path | None = None) -> tuple[bool, str]:
     """Verify bilateral CISO/Management Body + Independent Incident Responder bundle."""
+    if not isinstance(cert, Mapping):
+        return False, "invalid_nis2_bundle_type"
     ok, reason = verify_cosigned_attestation(
         dict(cert),
         require_distinct_keys=True,
@@ -280,10 +439,50 @@ def verify_nis2_bundle(cert: Mapping[str, Any], *, ca_file: Path | None = None) 
     )
     if not ok:
         return False, reason
-    payload = cert.get("payload") or {}
-    if payload.get("schema_version") != SCHEMA_VERSION or not payload.get("nis2_pass"):
+    if cert.get("adapter") != ADAPTER_NAME:
+        return False, "invalid_nis2_adapter"
+    payload = cert.get("payload")
+    if not isinstance(payload, Mapping):
+        return False, "invalid_nis2_payload_state"
+    if payload.get("schema_version") != SCHEMA_VERSION or payload.get("nis2_pass") is not True:
         return False, "invalid_nis2_payload_state"
     return True, reason
+
+
+def verify_nis2_bundle_bytes(
+    raw_bytes: bytes | bytearray,
+    *,
+    ca_file: Path | None = None,
+) -> tuple[bool, str]:
+    """Verify a serialized UTF-8 JSON NIS2 forensic bundle from raw bytes."""
+    if not isinstance(raw_bytes, (bytes, bytearray)):
+        return False, "invalid_bundle_bytes_type"
+    try:
+        text = bytes(raw_bytes).decode("utf-8")
+    except UnicodeDecodeError:
+        return False, "invalid_utf8_bundle"
+    try:
+        parsed = _loads_strict_json(text)
+    except ValueError as exc:
+        msg = str(exc)
+        if msg.startswith(("duplicate_json_key:", "invalid_json_constant:")):
+            return False, msg
+        return False, "invalid_json_bundle"
+    if not isinstance(parsed, Mapping):
+        return False, "invalid_nis2_bundle_type"
+    return verify_nis2_bundle(parsed, ca_file=ca_file)
+
+
+def verify_nis2_bundle_file(
+    bundle_path: Path | str,
+    *,
+    ca_file: Path | None = None,
+) -> tuple[bool, str]:
+    """Verify a serialized NIS2 forensic bundle JSON file from disk."""
+    path = Path(bundle_path)
+    if not path.is_file():
+        return False, "bundle_file_not_found"
+    return verify_nis2_bundle_bytes(path.read_bytes(), ca_file=ca_file)
 
 
 def build_sample_nis2_package(*, fail_mode: str | None = None) -> dict[str, Any]:
@@ -332,9 +531,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="EU NIS2 Art. 23 Incident & Art. 21 Sealer")
     parser.add_argument("--input", type=Path, help="Path to NIS2 JSON package (omit for built-in demo)")
     parser.add_argument("--fail-mode", default=None)
+    parser.add_argument("--out-cert", type=Path, default=None, help="Write canonical sealed certificate JSON to path")
+    parser.add_argument("--verify", type=Path, default=None, help="Verify a sealed NIS2 bundle JSON file offline")
+    parser.add_argument("--ciso-key-dir", type=Path, default=None, help="Override CISO Ed25519 key directory")
+    parser.add_argument("--responder-key-dir", type=Path, default=None, help="Override responder Ed25519 key directory")
     args = parser.parse_args(argv)
+
+    if args.verify is not None:
+        ok, reason = verify_nis2_bundle_file(args.verify)
+        print(json.dumps({"verified": ok, "reason": reason}, indent=2))
+        return 0 if ok else 2
+
     pkg = json.loads(args.input.read_text(encoding="utf-8")) if args.input else build_sample_nis2_package(fail_mode=args.fail_mode)
-    res = seal_nis2_attestation(pkg, deterministic_tsq=True)
+    seal_kwargs: dict[str, Any] = {"deterministic_tsq": True}
+    if args.ciso_key_dir is not None:
+        seal_kwargs["ciso_key_dir"] = args.ciso_key_dir
+    if args.responder_key_dir is not None:
+        seal_kwargs["responder_key_dir"] = args.responder_key_dir
+    res = seal_nis2_attestation(pkg, **seal_kwargs)
+    if args.out_cert is not None and res["certificate"] is not None:
+        args.out_cert.parent.mkdir(parents=True, exist_ok=True)
+        args.out_cert.write_bytes(canonical_json(res["certificate"]))
     print(json.dumps({"verdict": res["verdict"], "nis2_pass": res["nis2_pass"], "payload": res["evaluation"]["payload"]}, indent=2))
     return int(res["exit_code"])
 

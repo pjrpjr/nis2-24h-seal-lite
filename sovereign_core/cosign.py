@@ -10,6 +10,7 @@ Zero external Python dependencies: uses Python 3 stdlib + native `openssl`
 from __future__ import annotations
 
 import base64
+from datetime import datetime, timezone
 import fcntl
 import html
 import json
@@ -33,6 +34,63 @@ COSIGN_SCHEMA = "sovereign.cosign.v1"
 RFC3161_SCHEMA = "rfc3161.tsq.v1"
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _ROLE_SAFE_RE = re.compile(r"[^a-z0-9_-]+")
+_RFC3161_ALLOWED_KEYS = frozenset(
+    {
+        "schema",
+        "hash_algorithm",
+        "message_imprint_sha256",
+        "tsq_der_b64",
+        "tsq_sha256",
+        "cert_req",
+        "nonce_hex",
+        "created_at",
+        "tsr_der_b64",
+        "tsr_sha256",
+        "tsa_url",
+    }
+)
+_COSIGN_TOP_ALLOWED_KEYS = frozenset(
+    {
+        "schema",
+        "status",
+        "cert_id",
+        "adapter",
+        "subject",
+        "issued_at",
+        "nonce",
+        "payload_sha256",
+        "expected_counterparty_role",
+        "rfc3161_tsa",
+        "primary",
+        "counterparty",
+        "payload",
+    }
+)
+_SIGNER_ALLOWED_KEYS = frozenset(
+    {
+        "role",
+        "key_fingerprint",
+        "pub_key_pem",
+        "signed_at",
+        "envelope_sha256",
+        "signature_b64",
+    }
+)
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s or ("T" not in s and "t" not in s and " " not in s):
+        return None
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    return parsed.astimezone(timezone.utc) if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
 
 
 def sanitize_role(role: str) -> str:
@@ -149,10 +207,16 @@ def sign_bytes_ed25519(data: bytes, priv_key_path: Path) -> str:
 
 def verify_bytes_ed25519(data: bytes, signature_b64: str, pub_key_pem: str) -> tuple[bool, str]:
     """Verify an Ed25519 base64 signature against raw bytes and PEM public key."""
+    if not isinstance(signature_b64, str):
+        return False, "invalid_signature_base64"
     try:
         sig_bytes = base64.b64decode(signature_b64, validate=True)
     except Exception:
         return False, "invalid_signature_base64"
+    if base64.b64encode(sig_bytes).decode("ascii") != signature_b64:
+        return False, "non_canonical_signature_base64"
+    if len(sig_bytes) != 64:
+        return False, "invalid_ed25519_signature_length"
 
     with tempfile.TemporaryDirectory(prefix="sov_covrfy_") as td:
         pub_path = Path(td) / "pub.pem"
@@ -182,10 +246,11 @@ def verify_bytes_ed25519(data: bytes, signature_b64: str, pub_key_pem: str) -> t
     return True, "VERIFIED_ED25519"
 
 
-def _parse_openssl_tsq_text(text: str) -> tuple[str | None, str | None, str | None]:
-    """Parse `openssl ts -query -text` output into (hash_alg, message_hex, nonce_hex)."""
+def _parse_openssl_tsq_details(text: str) -> tuple[str | None, str | None, str | None, bool | None]:
+    """Parse `openssl ts -query -text` output into (hash_alg, message_hex, nonce_hex, cert_req)."""
     hash_alg: str | None = None
     nonce_hex: str | None = None
+    cert_req: bool | None = None
     hex_chunks: list[str] = []
     in_msg_data = False
 
@@ -204,7 +269,15 @@ def _parse_openssl_tsq_text(text: str) -> tuple[str | None, str | None, str | No
             if val.lower() != "unspecified":
                 nonce_hex = val
             continue
-        if line.startswith("Policy OID:") or line.startswith("Certificate required:") or line.startswith("Extensions:"):
+        if line.startswith("Certificate required:"):
+            in_msg_data = False
+            val = line.split(":", 1)[1].strip().lower()
+            if val == "yes":
+                cert_req = True
+            elif val == "no":
+                cert_req = False
+            continue
+        if line.startswith("Policy OID:") or line.startswith("Extensions:"):
             in_msg_data = False
             continue
         if in_msg_data and " - " in line:
@@ -217,6 +290,12 @@ def _parse_openssl_tsq_text(text: str) -> tuple[str | None, str | None, str | No
                     hex_chunks.append(token.lower())
 
     msg_hex = "".join(hex_chunks) if hex_chunks else None
+    return hash_alg, msg_hex, nonce_hex, cert_req
+
+
+def _parse_openssl_tsq_text(text: str) -> tuple[str | None, str | None, str | None]:
+    """Parse `openssl ts -query -text` output into (hash_alg, message_hex, nonce_hex)."""
+    hash_alg, msg_hex, nonce_hex, _ = _parse_openssl_tsq_details(text)
     return hash_alg, msg_hex, nonce_hex
 
 
@@ -290,6 +369,13 @@ def verify_rfc3161_anchor(
     ca_file: Path | None = None,
 ) -> tuple[bool, str]:
     """Offline verify an RFC 3161 TSQ anchor (and optional TSR when CAfile is supplied)."""
+    if not isinstance(anchor, dict):
+        return False, "rfc3161_invalid_type"
+
+    unexpected = set(anchor.keys()) - _RFC3161_ALLOWED_KEYS
+    if unexpected:
+        return False, f"rfc3161_unexpected_field:{sorted(unexpected)[0]}"
+
     required = (
         "schema",
         "hash_algorithm",
@@ -304,20 +390,31 @@ def verify_rfc3161_anchor(
     if anchor["schema"] != RFC3161_SCHEMA:
         return False, "rfc3161_unsupported_schema"
 
+    if anchor["hash_algorithm"] != "sha256":
+        return False, "rfc3161_hash_algorithm_mismatch"
+
     norm_expected = expected_digest_hex.strip().lower()
-    if str(anchor["message_imprint_sha256"]).lower() != norm_expected:
+    if not isinstance(anchor["message_imprint_sha256"], str) or anchor["message_imprint_sha256"] != norm_expected:
         return False, "rfc3161_digest_mismatch"
 
+    tsq_b64 = anchor["tsq_der_b64"]
+    if not isinstance(tsq_b64, str):
+        return False, "rfc3161_invalid_tsq_base64"
     try:
-        tsq_bytes = base64.b64decode(str(anchor["tsq_der_b64"]), validate=True)
+        tsq_bytes = base64.b64decode(tsq_b64, validate=True)
     except Exception:
         return False, "rfc3161_invalid_tsq_base64"
+    if base64.b64encode(tsq_bytes).decode("ascii") != tsq_b64:
+        return False, "rfc3161_non_canonical_tsq_base64"
 
-    if sha256_hex(tsq_bytes) != anchor["tsq_sha256"]:
+    if not isinstance(anchor["tsq_sha256"], str) or sha256_hex(tsq_bytes) != anchor["tsq_sha256"]:
         return False, "rfc3161_tsq_sha256_mismatch"
 
     if bytes.fromhex(norm_expected) not in tsq_bytes:
         return False, "rfc3161_der_digest_missing"
+
+    if "created_at" in anchor and _parse_iso_utc(anchor["created_at"]) is None:
+        return False, "rfc3161_invalid_created_at"
 
     with tempfile.TemporaryDirectory(prefix="sov_tsvrfy_") as td:
         tsq_path = Path(td) / "request.tsq"
@@ -330,38 +427,61 @@ def verify_rfc3161_anchor(
         if inspect.returncode != 0:
             return False, "rfc3161_openssl_tsq_invalid"
 
-        hash_alg, msg_hex, _ = _parse_openssl_tsq_text(inspect.stdout)
+        hash_alg, msg_hex, parsed_nonce_hex, parsed_cert_req = _parse_openssl_tsq_details(inspect.stdout)
         if hash_alg != "sha256":
             return False, f"rfc3161_unexpected_alg:{hash_alg}"
         if msg_hex != norm_expected:
             return False, "rfc3161_tsq_imprint_mismatch"
+        if "cert_req" in anchor and (type(anchor["cert_req"]) is not bool or anchor["cert_req"] is not parsed_cert_req):
+            return False, "rfc3161_cert_req_mismatch"
+        if "nonce_hex" in anchor and anchor["nonce_hex"] != parsed_nonce_hex:
+            return False, "rfc3161_nonce_mismatch"
 
         tsr_b64 = anchor.get("tsr_der_b64")
-        if tsr_b64 and ca_file is not None:
+        if tsr_b64 is None:
+            if anchor.get("tsa_url") is not None:
+                return False, "rfc3161_unexpected_tsa_url_without_tsr"
+            if anchor.get("tsr_sha256") is not None:
+                return False, "rfc3161_unexpected_tsr_sha256_without_tsr"
+        else:
+            if not isinstance(tsr_b64, str):
+                return False, "rfc3161_invalid_tsr_base64"
             try:
-                tsr_bytes = base64.b64decode(str(tsr_b64), validate=True)
+                tsr_bytes = base64.b64decode(tsr_b64, validate=True)
             except Exception:
                 return False, "rfc3161_invalid_tsr_base64"
+            if base64.b64encode(tsr_bytes).decode("ascii") != tsr_b64:
+                return False, "rfc3161_non_canonical_tsr_base64"
+            if "tsr_sha256" in anchor and anchor["tsr_sha256"] != sha256_hex(tsr_bytes):
+                return False, "rfc3161_tsr_sha256_mismatch"
             tsr_path = Path(td) / "response.tsr"
             tsr_path.write_bytes(tsr_bytes)
-            verify_proc = subprocess.run(
-                [
-                    "openssl",
-                    "ts",
-                    "-verify",
-                    "-in",
-                    str(tsr_path),
-                    "-queryfile",
-                    str(tsq_path),
-                    "-CAfile",
-                    str(ca_file),
-                ],
+            reply_inspect = subprocess.run(
+                ["openssl", "ts", "-reply", "-in", str(tsr_path), "-text"],
                 capture_output=True,
                 text=True,
             )
-            if verify_proc.returncode != 0:
-                return False, "rfc3161_tsr_verify_failed"
-            return True, "VERIFIED_RFC3161_TSR"
+            if reply_inspect.returncode != 0:
+                return False, "rfc3161_openssl_tsr_invalid"
+            if ca_file is not None:
+                verify_proc = subprocess.run(
+                    [
+                        "openssl",
+                        "ts",
+                        "-verify",
+                        "-in",
+                        str(tsr_path),
+                        "-queryfile",
+                        str(tsq_path),
+                        "-CAfile",
+                        str(ca_file),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                if verify_proc.returncode != 0:
+                    return False, "rfc3161_tsr_verify_failed"
+                return True, "VERIFIED_RFC3161_TSR"
 
     return True, "VERIFIED_RFC3161_TSQ_OFFLINE"
 
@@ -427,7 +547,7 @@ def initiate_cosign(
         include_nonce=not deterministic_tsq,
         include_cert=True,
     )
-    issued_at = utc_now_iso()
+    issued_at = str(tsa_anchor["created_at"])
     full_nonce = f"{nonce}|{tsa_anchor['tsq_sha256']}" if nonce else tsa_anchor["tsq_sha256"]
     cert_id = f"{adapter.upper()}-{payload_hash[:12].upper()}"
 
@@ -458,6 +578,13 @@ def initiate_cosign(
 
 
 def _verify_primary_section(cert: dict[str, Any]) -> tuple[bool, str]:
+    if not isinstance(cert, dict):
+        return False, "invalid_certificate_type"
+
+    unexpected_top = set(cert.keys()) - _COSIGN_TOP_ALLOWED_KEYS
+    if unexpected_top:
+        return False, f"unexpected_field:{sorted(unexpected_top)[0]}"
+
     required_top = (
         "schema",
         "cert_id",
@@ -478,22 +605,36 @@ def _verify_primary_section(cert: dict[str, Any]) -> tuple[bool, str]:
     if cert["schema"] != COSIGN_SCHEMA:
         return False, "unsupported_cosign_schema"
 
+    if _parse_iso_utc(cert["issued_at"]) is None:
+        return False, "invalid_issued_at"
+
     recomputed_payload = sha256_hex(canonical_json(cert["payload"]))
-    if recomputed_payload != cert["payload_sha256"]:
+    if not isinstance(cert["payload_sha256"], str) or recomputed_payload != cert["payload_sha256"]:
         return False, "payload_sha256_mismatch"
 
     ok_tsa, reason_tsa = verify_rfc3161_anchor(cert["rfc3161_tsa"], recomputed_payload)
     if not ok_tsa:
         return False, reason_tsa
 
+    if "created_at" in cert["rfc3161_tsa"] and cert["rfc3161_tsa"]["created_at"] != cert["issued_at"]:
+        return False, "rfc3161_created_at_mismatch"
+
     primary = cert["primary"]
     if not isinstance(primary, dict):
         return False, "primary_missing"
+    unexpected_p = set(primary.keys()) - _SIGNER_ALLOWED_KEYS
+    if unexpected_p:
+        return False, f"primary_unexpected_field:{sorted(unexpected_p)[0]}"
     for k in ("role", "key_fingerprint", "pub_key_pem", "signed_at", "envelope_sha256", "signature_b64"):
         if k not in primary:
             return False, f"primary_missing_field:{k}"
+        if not isinstance(primary[k], str):
+            return False, f"primary_invalid_field_type:{k}"
 
-    p_pub = str(primary["pub_key_pem"])
+    if primary["signed_at"] != cert["issued_at"]:
+        return False, "primary_signed_at_mismatch"
+
+    p_pub = primary["pub_key_pem"]
     if sha256_hex(p_pub.encode("utf-8"))[:16] != primary["key_fingerprint"]:
         return False, "primary_key_fingerprint_mismatch"
 
@@ -501,7 +642,7 @@ def _verify_primary_section(cert: dict[str, Any]) -> tuple[bool, str]:
     if sha256_hex(p_env) != primary["envelope_sha256"]:
         return False, "primary_envelope_sha256_mismatch"
 
-    ok_sig, reason_sig = verify_bytes_ed25519(p_env, str(primary["signature_b64"]), p_pub)
+    ok_sig, reason_sig = verify_bytes_ed25519(p_env, primary["signature_b64"], p_pub)
     if not ok_sig:
         return False, f"primary_{reason_sig}"
     return True, "PRIMARY_VERIFIED"
@@ -603,9 +744,22 @@ def verify_cosigned_attestation(
     if not isinstance(cp, dict):
         return False, "counterparty_missing"
 
+    unexpected_cp = set(cp.keys()) - _SIGNER_ALLOWED_KEYS
+    if unexpected_cp:
+        return False, f"counterparty_unexpected_field:{sorted(unexpected_cp)[0]}"
+
     for k in ("role", "key_fingerprint", "pub_key_pem", "signed_at", "envelope_sha256", "signature_b64"):
         if k not in cp:
             return False, f"counterparty_missing_field:{k}"
+        if not isinstance(cp[k], str):
+            return False, f"counterparty_invalid_field_type:{k}"
+
+    t_primary = _parse_iso_utc(cert["primary"]["signed_at"])
+    t_cp = _parse_iso_utc(cp["signed_at"])
+    if t_cp is None:
+        return False, "counterparty_invalid_signed_at"
+    if t_primary is not None and t_cp < t_primary:
+        return False, "counterparty_signed_at_clock_skew"
 
     if cp["role"] != cert["expected_counterparty_role"]:
         return False, "counterparty_role_mismatch"
@@ -615,7 +769,7 @@ def verify_cosigned_attestation(
         if cert["primary"]["role"] != exp_p or cp["role"] != exp_cp:
             return False, "expected_roles_mismatch"
 
-    cp_pub = str(cp["pub_key_pem"])
+    cp_pub = cp["pub_key_pem"]
     if sha256_hex(cp_pub.encode("utf-8"))[:16] != cp["key_fingerprint"]:
         return False, "counterparty_key_fingerprint_mismatch"
 
@@ -626,7 +780,7 @@ def verify_cosigned_attestation(
     if sha256_hex(cp_env) != cp["envelope_sha256"]:
         return False, "counterparty_envelope_sha256_mismatch"
 
-    ok_sig, reason_sig = verify_bytes_ed25519(cp_env, str(cp["signature_b64"]), cp_pub)
+    ok_sig, reason_sig = verify_bytes_ed25519(cp_env, cp["signature_b64"], cp_pub)
     if not ok_sig:
         return False, f"counterparty_{reason_sig}"
 
